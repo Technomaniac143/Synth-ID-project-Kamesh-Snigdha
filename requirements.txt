@@ -23,7 +23,7 @@ gradio>=5.0
 fastapi>=0.115
 uvicorn>=0.30
 opencv-python-headless>=4.9,<5   # 5.x drops the Haar face cascade the live detector uses
-onnxruntime>=1.18
+onnxruntime>=1.24.3
 websockets>=12.0
 
 # optional voice disruption: pip install speechbrain
