@@ -1,8 +1,8 @@
-"""Differentiable compression layer: Person B's half of the shared interface.
+"""Differentiable compression layer: the codec half of the protect/eval interface.
 
 Locked interface (SRS 2.1, overview section 13)::
 
-    codec_layer(x: Tensor, quality: Optional[float] = None) -> Tensor
+    codec_layer(x: Tensor, quality: float | None = None) -> Tensor
 
 ``x`` is a float tensor in [0, 1] with shape (B, 3, H, W), any H and W. The result has the
 same shape, dtype and device, lies in [0, 1], and gradients flow through it.
@@ -27,8 +27,8 @@ coefficient rounding to the Shin & Song polynomial instead).
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -37,7 +37,7 @@ import torch.nn.functional as F
 from ._ops import clamp_ste, no_autocast, quantize_8bit, round_cubic, round_ste
 from .augment import AugmentConfig, random_augment
 
-Quality = Optional[Union[float, int, Sequence[float], torch.Tensor]]
+Quality = float | int | Sequence[float] | torch.Tensor | None
 
 Q_MIN, Q_MAX = 30.0, 95.0
 
@@ -76,7 +76,7 @@ _YCC_OFFSET = torch.tensor([0.0, 128.0, 128.0])
 _ROUNDERS = {"ste": round_ste, "cubic": round_cubic}
 
 
-def quality_to_qtables(quality: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def quality_to_qtables(quality: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """IJG quality scaling (libjpeg ``jpeg_set_quality``, baseline-forced): (B,) -> 2 x (B, 8, 8)."""
     q = quality.to(torch.float32).clamp(1.0, 100.0)
     scale = torch.where(q < 50, torch.floor(5000.0 / q), 200.0 - 2.0 * q)[:, None, None]
@@ -85,11 +85,13 @@ def quality_to_qtables(quality: torch.Tensor) -> Tuple[torch.Tensor, torch.Tenso
     return luma, chroma
 
 
-def _quality_tensor(quality: Quality, batch: int, device) -> torch.Tensor:
+def _quality_tensor(quality: Quality, batch: int, device: str | torch.device | None) -> torch.Tensor:
     if isinstance(quality, torch.Tensor):
         q = quality.detach().to(device=device, dtype=torch.float32).flatten()
     elif isinstance(quality, (int, float)):
         q = torch.full((batch,), float(quality), device=device)
+    elif quality is None:
+        raise ValueError("a JPEG quality is required here")
     else:
         q = torch.tensor([float(v) for v in quality], device=device)
     if q.numel() == 1:
@@ -115,7 +117,7 @@ def _pixels(x: torch.Tensor) -> torch.Tensor:  # clip + round to 8-bit sample va
     return round_ste(clamp_ste(x, 0.0, 255.0))
 
 
-def _code_plane(plane: torch.Tensor, qtable: torch.Tensor, rnd) -> torch.Tensor:
+def _code_plane(plane: torch.Tensor, qtable: torch.Tensor, rnd: Callable[[torch.Tensor], torch.Tensor]) -> torch.Tensor:
     """Encode + decode one component plane (B, H, W) in 0..255, H and W multiples of 8."""
     d = _DCT.to(plane)
     coef = d @ _blockify(plane - 128.0) @ d.T
@@ -165,14 +167,16 @@ def diff_jpeg(x: torch.Tensor, quality: Quality, subsampling: str = "420",
 
 @dataclass
 class CodecConfig:
-    quality_range: Tuple[float, float] = (Q_MIN, Q_MAX)
+    """Settings of the differentiable codec layer: JPEG quality range, subsampling, rounding, EoT."""
+    quality_range: tuple[float, float] = (Q_MIN, Q_MAX)
     subsampling: str = "420"
     rounding: str = "ste"
     p_double_jpeg: float = 0.25          # earlier JPEG pass before augmentations (re-upload chain)
     augment: AugmentConfig = field(default_factory=AugmentConfig)
 
     @classmethod
-    def from_dict(cls, d: Optional[dict]) -> "CodecConfig":
+    def from_dict(cls, d: dict | None) -> CodecConfig:
+        """Build from the ``codec:`` config block; missing keys keep their defaults."""
         d = dict(d or {})
         unknown = set(d) - set(cls.__dataclass_fields__)
         if unknown:
@@ -186,10 +190,10 @@ class CodecConfig:
 class CodecLayer(nn.Module):
     """Configurable version of :func:`codec_layer` (same call signature).
 
-    Example for Person A's ablations: ``protect(x, eps, codec=CodecLayer(CodecConfig(quality_range=(50, 95))))``.
+    Example for protect/ ablations: ``protect(x, eps, codec=CodecLayer(CodecConfig(quality_range=(50, 95))))``.
     """
 
-    def __init__(self, config: Optional[CodecConfig] = None, generator: Optional[torch.Generator] = None):
+    def __init__(self, config: CodecConfig | None = None, generator: torch.Generator | None = None) -> None:
         super().__init__()
         self.config = config or CodecConfig()
         lo, hi = self.config.quality_range
@@ -197,13 +201,14 @@ class CodecLayer(nn.Module):
             raise ValueError("quality_range must satisfy 1 <= low <= high <= 100")
         self.generator = generator
 
-    def _random_quality(self, n: int, g: Optional[torch.Generator]) -> torch.Tensor:
+    def _random_quality(self, n: int, g: torch.Generator | None) -> torch.Tensor:
         lo, hi = self.config.quality_range
         dev = g.device if g is not None else torch.device("cpu")
         return lo + (hi - lo) * torch.rand(n, generator=g, device=dev)
 
-    def forward(self, x: torch.Tensor, quality: Quality = None, *, augment: Optional[bool] = None,
-                generator: Optional[torch.Generator] = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, quality: Quality = None, *, augment: bool | None = None,
+                generator: torch.Generator | None = None) -> torch.Tensor:
+        """Differentiable JPEG round trip of (B, 3, H, W) in [0, 1]; ``quality`` fixed or sampled per image."""
         cfg = self.config
         g = generator if generator is not None else self.generator
         do_augment = (quality is None) if augment is None else augment
@@ -219,12 +224,12 @@ class CodecLayer(nn.Module):
 _DEFAULT_LAYER = CodecLayer()
 
 
-def codec_layer(x: torch.Tensor, quality: Quality = None, *, augment: Optional[bool] = None,
-                generator: Optional[torch.Generator] = None) -> torch.Tensor:
+def codec_layer(x: torch.Tensor, quality: Quality = None, *, augment: bool | None = None,
+                generator: torch.Generator | None = None) -> torch.Tensor:
     """Locked interface. See the module docstring."""
     return _DEFAULT_LAYER(x, quality, augment=augment, generator=generator)
 
 
-def identity_codec(x: torch.Tensor, quality: Quality = None, **_) -> torch.Tensor:
+def identity_codec(x: torch.Tensor, quality: Quality = None, **_: object) -> torch.Tensor:
     """No-compression stub with the same signature (isolates attack problems from codec problems)."""
     return x

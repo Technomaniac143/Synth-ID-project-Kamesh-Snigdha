@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Third-party actions are pinned to a full commit SHA (the tag is in the comment); Dependabot
+# (.github/dependabot.yml) proposes updates, so a moved or compromised tag cannot change CI.
+jobs:
+  lint:
+    name: Lint (ruff, mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      # mypy needs the real packages (not just stubs) so its results match a developer machine
+      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -r requirements.txt "ruff>=0.6" "mypy>=1.11" types-PyYAML
+      - name: Ruff
+        run: ruff check .
+      - name: Mypy (settings in pyproject.toml)
+        run: mypy
+
+  web:
+    name: Web (eslint, node tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm test
+
+  security:
+    name: Security (bandit, pip-audit, npm audit, CSP)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: pip install "bandit[toml]>=1.7.9" "pip-audit>=2.7"
+      - name: Bandit (fail on medium or high)
+        run: bandit -c pyproject.toml -r protect eval synthid detect demo scripts --severity-level medium
+      - name: Known-vulnerable Python dependencies
+        run: pip-audit -r requirements.txt --progress-spinner off
+      - name: Known-vulnerable npm dev dependencies
+        run: npm audit --audit-level=high
+      - name: web/protect.html CSP hashes match its inline script and style
+        run: python scripts/csp_hashes.py --check
+
+  test:
+    name: Tests (pytest, CPU, no model downloads)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -r requirements-dev.txt
+      - name: Pytest with coverage (fails under the floor in pyproject.toml)
+        run: pytest --cov --cov-report=term --cov-report=xml

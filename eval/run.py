@@ -3,7 +3,7 @@
 Examples::
 
     python -m eval.run --synthetic 4 --encoders toy                 # smoke test, no downloads
-    python -m eval.run --data data/images --protect protect:protect # Person A's protector
+    python -m eval.run --data data/images --protect protect:protect # the real protector
 """
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ import importlib
 import json
 import math
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import torch
 
@@ -46,7 +47,7 @@ def _load_protect(spec: str) -> Callable:
     return getattr(importlib.import_module(module), attr or "protect")
 
 
-def main(argv=None) -> int:
+def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m eval.run", description="Protection survival benchmark")
     p.add_argument("--config", help="YAML config (default: configs/default.yaml)")
     p.add_argument("--data", help="image folder (default: data_dir from the config)")
@@ -62,8 +63,46 @@ def main(argv=None) -> int:
     p.add_argument("--max-images", type=int)
     p.add_argument("--device")
     p.add_argument("--out", default="results/latest")
-    a = p.parse_args(argv)
+    return p
 
+
+def _sd_hooks(a: argparse.Namespace, cfg: dict, device: torch.device) -> tuple[Callable | None, Callable | None]:
+    """SD img2img as a purifier attack and/or an editor, only when asked (it downloads ~2 GB)."""
+    if not (a.diffusion_purifier or a.editor):
+        return None, None
+    from .models import Img2Img
+    sd = Img2Img(cfg["models"]["sd"], device=device)
+
+    def purifier(x: torch.Tensor, strength: float) -> torch.Tensor:
+        return sd(x, prompt="", strength=strength, guidance=1.0)
+
+    def editor(x: torch.Tensor) -> torch.Tensor:
+        return sd(x, prompt=cfg["eval"]["editor_prompt"], strength=float(cfg["eval"]["editor_strength"]))
+
+    return (purifier if a.diffusion_purifier else None), (editor if a.editor else None)
+
+
+def _write_outputs(results: dict, meta: dict, out_dir: Path) -> None:
+    """results.json, survival / attack plots, and a one-line summary per method."""
+    with open(out_dir / "results.json", "w", encoding="utf-8") as f:
+        json.dump(_jsonable({"meta": meta, "results": results}), f, indent=2)
+    first = next(iter(results.values()))
+    for metric in [m for m in PLOT_METRICS if m in available_metrics(first)]:
+        plot_survival(results, metric, title=f"{metric} vs. attack strength").savefig(out_dir / f"survival_{metric}.png", dpi=130)
+        plot_attacks(results, metric).savefig(out_dir / f"attacks_{metric}.png", dpi=130)
+    for label, r in results.items():
+        imp, fs = r["imperceptibility"], r["file_size"]
+        line = f"[{label}] PSNR {imp['psnr']['mean']:.2f} dB, SSIM {imp['ssim']['mean']:.4f}"
+        if "lpips" in imp:
+            line += f", LPIPS {imp['lpips']['mean']:.4f}"
+        line += f", JPEG-Q75 size {fs['jpeg_q75_size_pct']['mean']:+.2f}%" if "jpeg_q75_size_pct" in fs else ""
+        print(line)
+    print(f"wrote {out_dir / 'results.json'} and plots")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command-line entry point of the survival benchmark."""
+    a = _parser().parse_args(argv)
     cfg = load_config(a.config)
     torch.manual_seed(int(cfg["seed"]))
     device = torch.device(a.device) if a.device else default_device()
@@ -72,17 +111,10 @@ def main(argv=None) -> int:
     dataset = (SyntheticImages(a.synthetic, size=min(size, 256), seed=int(cfg["seed"])) if a.synthetic
                else ImageFolder(a.data or cfg["data_dir"], size=size))
 
-    from .models import Img2Img, build_encoders  # heavy imports only when needed
+    from .models import build_encoders  # heavy imports only when needed
     names = [n.strip() for n in a.encoders.split(",") if n.strip()]
     encoders = build_encoders(cfg["models"], names, device=device)
-    purifier = editor = None
-    if a.diffusion_purifier or a.editor:
-        sd = Img2Img(cfg["models"]["sd"], device=device)
-        if a.diffusion_purifier:
-            purifier = lambda x, strength: sd(x, prompt="", strength=strength, guidance=1.0)  # noqa: E731
-        if a.editor:
-            editor = lambda x: sd(x, prompt=cfg["eval"]["editor_prompt"],  # noqa: E731
-                                  strength=float(cfg["eval"]["editor_strength"]))
+    purifier, editor = _sd_hooks(a, cfg, device)
     suite = default_suite(**cfg["eval"], diffusion_purifier=purifier)
 
     codec = CodecLayer(CodecConfig.from_dict(cfg["codec"])) if a.codec == "layer" else identity_codec
@@ -98,25 +130,9 @@ def main(argv=None) -> int:
         results[label] = evaluate(fn, dataset, transforms=suite, encoders=encoders, device=device,
                                   use_lpips=not a.no_lpips, size_qualities=cfg["eval"]["size_qualities"],
                                   editor=editor, max_images=a.max_images)
-
     meta = {"eps_255": eps * 255, "protect": a.protect, "codec": a.codec, "config": cfg,
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "torch": torch.__version__}
-    with open(out_dir / "results.json", "w", encoding="utf-8") as f:
-        json.dump(_jsonable({"meta": meta, "results": results}), f, indent=2)
-
-    first = next(iter(results.values()))
-    for metric in [m for m in PLOT_METRICS if m in available_metrics(first)]:
-        plot_survival(results, metric, title=f"{metric} vs. attack strength").savefig(out_dir / f"survival_{metric}.png", dpi=130)
-        plot_attacks(results, metric).savefig(out_dir / f"attacks_{metric}.png", dpi=130)
-
-    for label, r in results.items():
-        imp, fs = r["imperceptibility"], r["file_size"]
-        line = f"[{label}] PSNR {imp['psnr']['mean']:.2f} dB, SSIM {imp['ssim']['mean']:.4f}"
-        if "lpips" in imp:
-            line += f", LPIPS {imp['lpips']['mean']:.4f}"
-        line += f", JPEG-Q75 size {fs['jpeg_q75_size_pct']['mean']:+.2f}%" if "jpeg_q75_size_pct" in fs else ""
-        print(line)
-    print(f"wrote {out_dir / 'results.json'} and plots")
+    _write_outputs(results, meta, out_dir)
     return 0
 
 

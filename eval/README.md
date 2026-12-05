@@ -1,6 +1,6 @@
 # Person B module: compression layer, evaluation, demo
 
-Implements Person B's deliverables from `project_overview_no_mvp.md` section 13 and SRS section 2:
+Implements Person B's deliverables from `docs/project_overview.md` section 13 and `docs/SRS.md` section 2:
 `codec_layer`, `evaluate(protect_fn, dataset)`, survival plots, purifier tests and the Gradio demo.
 Person A's code goes in `protect/`; nothing here depends on it.
 

@@ -1,12 +1,12 @@
-"""Stand-ins so Person B can work before Person A's ``protect()`` exists (overview section 13)."""
+"""Stand-ins for ``protect()`` so the harness runs without model weights (overview section 13)."""
 from __future__ import annotations
 
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import torch
 
 
-def fake_protect(media: torch.Tensor, eps: float = 8 / 255, codec: Optional[Callable] = None, *,
+def fake_protect(media: torch.Tensor, eps: float = 8 / 255, codec: Callable | None = None, *,
                  seed: int = 0) -> torch.Tensor:
     """Same signature as ``protect(media, eps, codec=codec_layer)``: adds i.i.d. uniform noise in
     [-eps, eps] (fixed seed). ``codec`` is accepted and ignored. Also the random-noise baseline:

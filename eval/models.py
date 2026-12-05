@@ -6,7 +6,8 @@ img2img pipeline used both as the editing attack and (at low strength) as a diff
 from __future__ import annotations
 
 import warnings
-from typing import Callable, Dict, Iterable, Optional
+from collections.abc import Callable, Iterable
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -21,20 +22,26 @@ CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 class VAEEncoder(nn.Module):
     """Stable Diffusion VAE encoder; returns the scaled latent mean (what PhotoGuard/Mist attack)."""
 
-    def __init__(self, model_id: str = "stabilityai/sd-vae-ft-mse", subfolder: Optional[str] = None,
-                 device=None, dtype: torch.dtype = torch.float32):
+    def __init__(self, model_id: str = "stabilityai/sd-vae-ft-mse", subfolder: str | None = None,
+                 device: str | torch.device | None = None, dtype: torch.dtype = torch.float32) -> None:
         super().__init__()
         from diffusers import AutoencoderKL
+
+        from protect.hub import pinned_revision, use_safetensors
 
         self.device_ = torch.device(device) if device is not None else default_device()
         self.dtype_ = dtype
         kwargs = {"subfolder": subfolder} if subfolder else {}
-        self.vae = AutoencoderKL.from_pretrained(model_id, torch_dtype=dtype, **kwargs).to(self.device_).eval()
+        self.vae = AutoencoderKL.from_pretrained(
+            model_id, torch_dtype=dtype, revision=pinned_revision(model_id),
+            use_safetensors=use_safetensors(model_id), **kwargs,
+        ).to(self.device_).eval()
         self.vae.requires_grad_(False)
         self.scaling = float(getattr(self.vae.config, "scaling_factor", 0.18215))
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Scaled latent mean of (B, 3, H, W) images in [0, 1]."""
         h, w = x.shape[-2:]
         x = x[..., : h // 8 * 8, : w // 8 * 8].to(self.device_, self.dtype_)
         return self.vae.encode(x * 2 - 1).latent_dist.mean.float() * self.scaling
@@ -43,19 +50,27 @@ class VAEEncoder(nn.Module):
 class CLIPImageEncoder(nn.Module):
     """CLIP image embedding (L2-normalised). Preprocessing mirrors CLIPImageProcessor in torch."""
 
-    def __init__(self, model_id: str = "openai/clip-vit-base-patch32", device=None):
+    mean: torch.Tensor
+    std: torch.Tensor
+
+    def __init__(self, model_id: str = "openai/clip-vit-base-patch32", device: str | torch.device | None = None) -> None:
         super().__init__()
         from transformers import CLIPModel, CLIPTokenizer
 
+        from protect.hub import pinned_revision, use_safetensors
+
+        rev = pinned_revision(model_id)
         self.device_ = torch.device(device) if device is not None else default_device()
-        self.model = CLIPModel.from_pretrained(model_id).to(self.device_).eval()
+        model = cast(Any, CLIPModel.from_pretrained(model_id, revision=rev, use_safetensors=use_safetensors(model_id)))
+        self.model = model.to(self.device_).eval()
         self.model.requires_grad_(False)
-        self.tokenizer = CLIPTokenizer.from_pretrained(model_id)
+        self.tokenizer = CLIPTokenizer.from_pretrained(model_id, revision=rev)
         self.size = int(self.model.config.vision_config.image_size)
         self.register_buffer("mean", torch.tensor(CLIP_MEAN).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor(CLIP_STD).view(1, 3, 1, 1), persistent=False)
 
     def preprocess(self, x: torch.Tensor) -> torch.Tensor:
+        """Resize the short side, centre-crop and normalise exactly like ``CLIPImageProcessor``."""
         h, w = x.shape[-2:]
         s = self.size / min(h, w)
         nh, nw = max(self.size, round(h * s)), max(self.size, round(w * s))
@@ -67,12 +82,14 @@ class CLIPImageEncoder(nn.Module):
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Unit-norm CLIP image embedding of (B, 3, H, W) images in [0, 1]."""
         pv = self.preprocess(x.to(self.device_))
         pooled = self.model.vision_model(pixel_values=pv).pooler_output
         return F.normalize(self.model.visual_projection(pooled).float(), dim=-1)
 
     @torch.no_grad()
-    def encode_text(self, texts) -> torch.Tensor:
+    def encode_text(self, texts: Iterable[str]) -> torch.Tensor:
+        """Unit-norm CLIP text embedding of each string."""
         tok = self.tokenizer(list(texts), padding=True, truncation=True, return_tensors="pt").to(self.device_)
         pooled = self.model.text_model(input_ids=tok["input_ids"], attention_mask=tok["attention_mask"]).pooler_output
         return F.normalize(self.model.text_projection(pooled).float(), dim=-1)
@@ -81,20 +98,22 @@ class CLIPImageEncoder(nn.Module):
 class ToyEncoder(nn.Module):
     """Fixed random conv net. Test-only stand-in when no pretrained weights are available."""
 
-    def __init__(self, seed: int = 0, device=None):
+    def __init__(self, seed: int = 0, device: str | torch.device | None = None) -> None:
         super().__init__()
         g = torch.Generator().manual_seed(seed)
-        self.convs = nn.ModuleList([nn.Conv2d(3, 16, 4, 2, 1), nn.Conv2d(16, 32, 4, 2, 1), nn.Conv2d(32, 4, 4, 2, 1)])
+        convs = [nn.Conv2d(3, 16, 4, 2, 1), nn.Conv2d(16, 32, 4, 2, 1), nn.Conv2d(32, 4, 4, 2, 1)]
+        self.convs = nn.ModuleList(convs)
         with torch.no_grad():
-            for c in self.convs:
+            for c in convs:
                 c.weight.copy_(torch.randn(c.weight.shape, generator=g) * 0.2)
-                c.bias.zero_()
+                nn.init.zeros_(cast(torch.Tensor, c.bias))
         self.requires_grad_(False)
         self.to(torch.device(device) if device is not None else torch.device("cpu"))
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x.to(self.convs[0].weight) * 2 - 1
+        """Flattened random-conv features of (B, 3, H, W) images in [0, 1]."""
+        x = x.to(cast(nn.Conv2d, self.convs[0]).weight) * 2 - 1
         for i, c in enumerate(self.convs):
             x = c(x)
             if i < len(self.convs) - 1:
@@ -112,17 +131,20 @@ class Img2Img:
 
     def __init__(self, model_id: str = "stable-diffusion-v1-5/stable-diffusion-v1-5", prompt: str = "",
                  strength: float = 0.5, steps: int = 30, guidance: float = 7.5, seed: int = 0,
-                 device=None, dtype: Optional[torch.dtype] = None):
+                 device: str | torch.device | None = None, dtype: torch.dtype | None = None) -> None:
         from diffusers import StableDiffusionImg2ImgPipeline
+
+        from protect.hub import pinned_revision, use_safetensors
 
         self.device = torch.device(device) if device is not None else default_device()
         self.dtype = dtype or (torch.float16 if self.device.type == "cuda" else torch.float32)
-        kw = dict(torch_dtype=self.dtype, safety_checker=None, requires_safety_checker=False)
+        kw = dict(torch_dtype=self.dtype, safety_checker=None, requires_safety_checker=False,
+                  revision=pinned_revision(model_id), use_safetensors=use_safetensors(model_id))
         pipe = None
         if self.dtype == torch.float16:
             try:
                 pipe = StableDiffusionImg2ImgPipeline.from_pretrained(model_id, variant="fp16", **kw)
-            except Exception:  # repo without an fp16 variant -> load full weights and cast
+            except (OSError, ValueError):  # repo without an fp16 variant -> load full weights and cast
                 pipe = None
         if pipe is None:
             pipe = StableDiffusionImg2ImgPipeline.from_pretrained(model_id, **kw)
@@ -131,9 +153,10 @@ class Img2Img:
         self.prompt, self.strength, self.steps, self.guidance, self.seed = prompt, strength, steps, guidance, seed
 
     @torch.no_grad()
-    def __call__(self, x: torch.Tensor, prompt: Optional[str] = None, strength: Optional[float] = None,
-                 steps: Optional[int] = None, guidance: Optional[float] = None,
-                 seed: Optional[int] = None) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, prompt: str | None = None, strength: float | None = None,
+                 steps: int | None = None, guidance: float | None = None,
+                 seed: int | None = None) -> torch.Tensor:
+        """Edit (B, 3, H, W) images in [0, 1] with SD img2img; unset arguments use the constructor's."""
         b, _, h, w = x.shape
         x = x[..., : h // 8 * 8, : w // 8 * 8].float().clamp(0, 1).to(self.device)
         s = self.seed if seed is None else seed
@@ -146,10 +169,10 @@ class Img2Img:
         return out.float().clamp(0, 1)
 
 
-def build_encoders(models_cfg: dict, names: Iterable[str] = ("vae", "clip"), device=None,
-                   strict: bool = False) -> Dict[str, Callable]:
+def build_encoders(models_cfg: dict, names: Iterable[str] = ("vae", "clip"), device: str | torch.device | None = None,
+                   strict: bool = False) -> dict[str, Callable]:
     """Instantiate the named encoders; failures (no network, missing package) warn and skip."""
-    encoders: Dict[str, Callable] = {}
+    encoders: dict[str, Callable] = {}
     for name in names:
         try:
             if name == "vae":

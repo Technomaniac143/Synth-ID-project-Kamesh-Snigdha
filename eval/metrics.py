@@ -12,6 +12,7 @@ def _4d(x: torch.Tensor) -> torch.Tensor:
 
 
 def mse(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Mean squared error per image."""
     a, b = _4d(a).float(), _4d(b).float()
     return ((a - b) ** 2).flatten(1).mean(1)
 
@@ -31,7 +32,7 @@ def ssim(a: torch.Tensor, b: torch.Tensor, data_range: float = 1.0, win: int = 1
     k = gaussian_kernel1d(sigma, a.device, a.dtype, radius=(win - 1) // 2)
     k2 = (k[:, None] * k[None, :]).expand(c, 1, win, win)
 
-    def filt(t):
+    def filt(t: torch.Tensor) -> torch.Tensor:
         return F.conv2d(t, k2, groups=c)
 
     mu_a, mu_b = filt(a), filt(b)
@@ -44,18 +45,20 @@ def ssim(a: torch.Tensor, b: torch.Tensor, data_range: float = 1.0, win: int = 1
 
 
 def linf_255(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Largest per-pixel difference per image, in /255 units."""
     a, b = _4d(a).float(), _4d(b).float()
     return (a - b).abs().flatten(1).amax(1) * 255.0
 
 
 def rms_255(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Root-mean-square difference per image, in /255 units."""
     return mse(a, b).sqrt() * 255.0
 
 
 class LPIPS:
     """Wrapper around the ``lpips`` package (AlexNet by default). Lower = more similar."""
 
-    def __init__(self, net: str = "alex", device=None):
+    def __init__(self, net: str = "alex", device: str | torch.device | None = None) -> None:
         import lpips  # optional dependency, imported lazily
 
         self.device = torch.device(device) if device is not None else torch.device("cpu")
@@ -64,5 +67,6 @@ class LPIPS:
 
     @torch.no_grad()
     def __call__(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """LPIPS distance between two (3, H, W) or (B, 3, H, W) images in [0, 1]."""
         a, b = _4d(a).float().to(self.device), _4d(b).float().to(self.device)
         return self.model(a * 2 - 1, b * 2 - 1).flatten()

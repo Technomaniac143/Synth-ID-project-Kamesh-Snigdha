@@ -1,236 +1,212 @@
-"""Gradio demo: protect an image, attack it, and check what survives.
+"""Synth-ID Protect: protect a photo or video, or check who owns a file.
 
-    python demo/app.py [--port 7860] [--share]
+    python demo/app.py [--port 7860] [--share] [--preset fast|pipeline]
 
-Uses Person A's ``protect()`` when ``from protect import protect`` works, otherwise the
-random-noise stub. Model-based checks (SD VAE, SD img2img) download weights on first use.
-Images move between steps as exact 8-bit arrays in ``gr.State`` and are displayed as PNG, so the
-UI never re-compresses the perturbation (Gradio's default display format is lossy WebP).
+Photo, Video and Voice tabs run the full pipeline (synthid.protect_file): owner-ID watermark + AI
+disruption (face/image editors for pictures, speaker encoders for voice when ``speechbrain`` is
+installed); video also carries the owner ID in its audio track. The Verify tab reads the owner
+back from any photo, video or audio file (synthid.verify_file). ``--preset`` picks the photo PGD
+preset (default ``fast``); video uses ``synthid.video_pgd_preset`` from configs/default.yaml.
 """
 from __future__ import annotations
 
 import argparse
+import logging
+import os
+import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import gradio as gr  # noqa: E402
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
-import torch  # noqa: E402
-from PIL import Image  # noqa: E402
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")  # no telemetry: nothing leaves this machine
 
-from eval import bind_protect, codec_layer, evaluate, fake_protect, identity_codec, load_config  # noqa: E402
-from eval._ops import default_device  # noqa: E402
-from eval.metrics import linf_255, psnr, rms_255, ssim  # noqa: E402
-from eval.plots import plot_survival  # noqa: E402
-from eval.transforms import default_suite, encode, pil_to_tensor, quantize, to_pil  # noqa: E402
+import gradio as gr
 
-CFG = load_config()
-DEVICE = default_device()
-MAX_SIDE = 512
-STUB = "Random-noise stub (baseline)"
+from synthid import Settings, Vault, protect_file, verify_file
+from synthid.config import load
+from synthid.router import detect_modality
+
+log = logging.getLogger("synthid.demo")
+
+CFG = load()
+STATE = {"preset": "fast"}
+MAX_UPLOAD = "500mb"
+"""Largest file the UI accepts (a 1080p clip of a few minutes); larger uploads are refused."""
+_VAULT = {}
+_WORK = tempfile.TemporaryDirectory(prefix="synthid_demo_")
+"""Every protected output lives under this folder; it is deleted when the app exits."""
+KINDS = {"image": "photo", "video": "video", "audio": "voice clip"}
 
 
-def _load_protectors():
+def _vault() -> Vault:
+    if "v" not in _VAULT:
+        _VAULT["v"] = Vault()
+    return _VAULT["v"]
+
+
+def _modality(path: str | Path) -> str | None:
     try:
-        from protect import protect as impl  # Person A's module
-        return {"Person A protect()": impl, STUB: fake_protect}, ""
-    except Exception as e:  # not written yet, or failing to import
-        return {STUB: fake_protect}, f"Person A's `protect()` is not importable yet ({type(e).__name__}); using the stub."
+        return detect_modality(path)[0]
+    except (OSError, ValueError, RuntimeError):  # unreadable, or not a format we route
+        return None
 
 
-PROTECTORS, PROTECT_NOTE = _load_protectors()
-ATTACKS = {t.name: t for t in default_suite(**CFG["eval"])}
-_MODELS: dict = {}
+def _elapsed(s: float) -> str:
+    return f"{s:.0f} s" if s < 90 else f"{int(s // 60)}m {int(s % 60):02d}s"
 
 
-def _vae():
-    if "vae" not in _MODELS:
-        from eval.models import VAEEncoder
-        _MODELS["vae"] = VAEEncoder(CFG["models"]["vae"], CFG["models"].get("vae_subfolder"), device=DEVICE)
-    return _MODELS["vae"]
+def _run(path: str | None, owner: str | None, expected: str, progress: gr.Progress) -> tuple[str, str]:
+    """Protect one file of the ``expected`` modality; returns (output path, status line)."""
+    if not path:
+        raise gr.Error(f"Add a {KINDS[expected]} first.")
+    src = Path(path)
+    got = _modality(src)
+    if got != expected:
+        hint = f" — use the {KINDS[got].split()[0].title()} tab" if got in KINDS else ""
+        raise gr.Error(f"That isn't a supported {KINDS[expected]}{hint}.")
+
+    st = Settings.from_config(CFG, preset=STATE["preset"])
+    progress(0, desc="Starting…")
+    work = Path(tempfile.mkdtemp(dir=_WORK.name)) / src.name     # output keeps the user's file name
+    shutil.copy(src, work)
+    t0 = time.time()
+    try:
+        rep = protect_file(work, (owner or "").strip() or "Synth-ID user", settings=st, vault=_vault(),
+                           cfg=CFG, progress=lambda f, text: progress(f, desc=text))
+    except gr.Error:
+        raise
+    except Exception as e:
+        log.exception("protection failed")  # full detail in the local log, not in the browser
+        raise gr.Error(f"Protection failed ({type(e).__name__}). See the terminal for details.") from None
+    finally:
+        work.unlink(missing_ok=True)
+
+    sv = rep.get("self_verify") or {}
+    if not sv.get("detected"):
+        status = "⚠ Protected, but the owner ID did not verify"
+    elif expected == "video" and sv.get("binding") == "match":
+        status = "✓ Protected · owner ID in frames + audio"
+    elif expected == "audio":
+        shield = ("voice-clone shield on" if rep.get("voice_disrupted")
+                  else "voice-clone shield off (pip install speechbrain to enable)")
+        status = f"✓ Protected · owner ID verified · {shield}"
+    else:
+        status = "✓ Protected · owner ID verified"
+    return rep["output"], f"{status} · {_elapsed(time.time() - t0)}"
 
 
-def _sd():
-    if "sd" not in _MODELS:
-        from eval.models import Img2Img
-        _MODELS["sd"] = Img2Img(CFG["models"]["sd"], device=DEVICE)
-    return _MODELS["sd"]
+def protect_photo(path: str | None, owner: str | None,
+                  progress: gr.Progress = gr.Progress()) -> tuple[str, str]:  # noqa: B008 - Gradio injects progress this way
+    """Protect a photo from the Photo tab."""
+    return _run(path, owner, "image", progress)
 
 
-def prepare(img: Image.Image) -> torch.Tensor:
-    """Longest side <= 512, then centre-crop both sides to multiples of 8 (VAE/SD requirement)."""
-    img = img.convert("RGB")
-    w, h = img.size
-    s = min(1.0, MAX_SIDE / max(w, h))
-    if s < 1:
-        img = img.resize((max(8, round(w * s)), max(8, round(h * s))), Image.Resampling.BICUBIC)
-    w, h = img.size
-    cw, ch = w // 8 * 8, h // 8 * 8
-    if cw < 16 or ch < 16:
-        raise gr.Error("Image is too small (need at least 16x16 pixels).")
-    left, top = (w - cw) // 2, (h - ch) // 2
-    return pil_to_tensor(img.crop((left, top, left + cw, top + ch)))
+def protect_video(path: str | None, owner: str | None,
+                  progress: gr.Progress = gr.Progress()) -> tuple[str, str]:  # noqa: B008 - Gradio injects progress this way
+    """Protect a video from the Video tab."""
+    return _run(path, owner, "video", progress)
 
 
-def _u8(t: torch.Tensor) -> np.ndarray:
-    return (t.clamp(0, 1) * 255).round().to(torch.uint8).permute(1, 2, 0).numpy()
+def protect_voice(path: str | None, owner: str | None,
+                  progress: gr.Progress = gr.Progress()) -> tuple[str, str]:  # noqa: B008 - Gradio injects progress this way
+    """Protect a voice clip from the Voice tab."""
+    return _run(path, owner, "audio", progress)
 
 
-def _unpack(state):
-    if not state:
-        raise gr.Error("Protect an image first.")
-    f = lambda a: torch.from_numpy(np.array(a, dtype=np.uint8)).permute(2, 0, 1).float() / 255  # noqa: E731
-    return f(state["x"]), f(state["xa"]), float(state["eps"])
+def verify(path: str | None) -> str:
+    """Read the owner ID from any photo, video or audio file (Verify tab)."""
+    if not path:
+        raise gr.Error("Add a file to check.")
+    if _modality(path) is None:
+        raise gr.Error("That isn't a photo, video or audio file.")
+    try:
+        r = verify_file(path, vault=_vault())
+    except Exception as e:
+        log.exception("verify failed")
+        raise gr.Error(f"Check failed ({type(e).__name__}). See the terminal for details.") from None
+    if not r.get("detected"):
+        return "No Synth-ID mark found."
+    owners = ", ".join(r.get("owners") or []) or "unknown owner (not in this vault)"
+    line = f"✓ Owner: **{owners}**"
+    binding = r.get("binding") or ""
+    if binding == "match":
+        line += " · frames + audio match"
+    elif binding and binding != "no audio track":
+        line += f" · ⚠ {binding}"
+    if r.get("scheme") == "browser-demo":
+        line += " · browser demo key (not proof of ownership)"
+    elif r.get("scheme") == "python" and r.get("owners"):
+        line += (" · exact file as protected" if r.get("exact_file_record")
+                 else " · changed since it was protected (edited or re-encoded)")
+    return line
 
 
-def _df(rows):
-    return pd.DataFrame(rows, columns=["metric", "value"])
-
-
-def _size_pct(x, xa, fmt, q=None):
-    s0, s1 = len(encode(x, fmt, q)), len(encode(xa, fmt, q))
-    return f"{100 * (s1 - s0) / s0:+.2f}%  ({s0 / 1024:.1f} -> {s1 / 1024:.1f} KiB)"
-
-
-def do_protect(img, eps_255, method, use_codec):
-    if img is None:
-        raise gr.Error("Upload an image first.")
-    x = prepare(img)
-    eps = float(eps_255) / 255
-    codec = codec_layer if use_codec else identity_codec
-    t0 = time.perf_counter()
-    xa = PROTECTORS[method](x[None].to(DEVICE), eps, codec=codec)
-    elapsed = time.perf_counter() - t0
-    xa = quantize(xa.detach().float()[0].cpu())
-    delta_vis = to_pil((xa - x) / (2 * eps) + 0.5)          # [-eps, eps] stretched to [0, 1]
-    rows = [
-        ("image size (px)", f"{x.shape[2]} x {x.shape[1]}"),
-        ("PSNR (dB)", f"{psnr(x, xa).item():.2f}"),
-        ("SSIM", f"{ssim(x, xa).item():.4f}"),
-        ("L-inf change (/255)", f"{linf_255(x, xa).item():.0f}  (budget {float(eps_255):g})"),
-        ("RMS change (/255)", f"{rms_255(x, xa).item():.2f}"),
-        ("JPEG Q75 size", _size_pct(x, xa, "JPEG", 75)),
-        ("JPEG Q90 size", _size_pct(x, xa, "JPEG", 90)),
-        ("PNG size", _size_pct(x, xa, "PNG")),
-        ("protect time (s)", f"{elapsed:.2f}"),
-    ]
-    path = Path(tempfile.mkdtemp(prefix="protected_")) / "protected.png"
-    to_pil(xa).save(path)
-    state = {"x": _u8(x), "xa": _u8(xa), "eps": eps}
-    return to_pil(xa), delta_vis, _df(rows), str(path), state
-
-
-def _vae_dist(a: torch.Tensor, b: torch.Tensor) -> float:
-    e = _vae()(torch.stack([a, b]).to(DEVICE)).flatten(1)
-    return (e[1] - e[0]).pow(2).mean().sqrt().item()
-
-
-def do_attack(state, attack_name, use_vae):
-    x, xa, _ = _unpack(state)
-    tc, ta = ATTACKS[attack_name](x), ATTACKS[attack_name](xa)
-    r0, r1 = rms_255(x, xa).item(), rms_255(tc, ta).item()
-    rows = [("pixel residual RMS, no attack (/255)", f"{r0:.2f}"),
-            ("pixel residual RMS after attack (/255)", f"{r1:.2f}"),
-            ("pixel residual retention", f"{r1 / r0:.3f}" if r0 > 0 else "n/a")]
-    if use_vae:
-        d0, d1 = _vae_dist(x, xa), _vae_dist(tc, ta)
-        rows += [("VAE latent distance, no attack", f"{d0:.4f}"),
-                 ("VAE latent distance after attack", f"{d1:.4f}"),
-                 ("VAE retention", f"{d1 / d0:.3f}" if d0 > 0 else "n/a")]
-    return to_pil(tc), to_pil(ta), _df(rows)
-
-
-def do_survival(state, use_vae):
-    x, xa, eps = _unpack(state)
-    encoders = {"vae": _vae()} if use_vae else {}
-    kw = dict(transforms=list(ATTACKS.values()), encoders=encoders, device=DEVICE, use_lpips=False,
-              size_qualities=(), progress=False)
-    results = {
-        "protected": evaluate(lambda t: xa[None].to(t.device), [x], **kw),
-        f"random noise (eps {eps * 255:g}/255)": evaluate(bind_protect(fake_protect, eps), [x], **kw),
-    }
-    metric = "vae_retention" if use_vae else "residual_retention"
-    return plot_survival(results, metric, title=f"{metric}: 1.0 = attack removed nothing")
-
-
-def do_edit(state, attack_name, prompt, strength, steps, seed):
-    x, xa, _ = _unpack(state)
-    tc, ta = ATTACKS[attack_name](x), ATTACKS[attack_name](xa)
-    out = _sd()(torch.stack([tc, ta]).to(DEVICE), prompt=prompt, strength=float(strength),
-                steps=int(steps), guidance=7.5, seed=int(seed)).cpu()
-    rows = [("PSNR between the two edits (dB)", f"{psnr(out[0], out[1]).item():.2f}"),
-            ("SSIM between the two edits", f"{ssim(out[0], out[1]).item():.4f}")]
-    return to_pil(out[0]), to_pil(out[1]), _df(rows)
-
-
-def _img(label):
-    return gr.Image(type="pil", format="png", label=label, interactive=False)
+def _protect_tab(kind: str, fn: Callable[..., Any]) -> None:
+    big = dict(height=440)
+    with gr.Row(equal_height=True):
+        if kind == "image":
+            inp = gr.Image(label="Original", type="filepath", image_mode=None, sources=["upload", "clipboard"], **big)
+            out = gr.Image(label="Protected", type="filepath", interactive=False,
+                           buttons=["download", "fullscreen"], **big)
+        elif kind == "video":
+            inp = gr.Video(label="Original", sources=["upload"], format=None, **big)
+            out = gr.Video(label="Protected", format=None, interactive=False, buttons=["download"], **big)
+        else:
+            inp = gr.Audio(label="Original voice clip", type="filepath", sources=["upload", "microphone"])
+            out = gr.Audio(label="Protected voice clip", type="filepath", interactive=False, buttons=["download"])
+    with gr.Row():
+        owner = gr.Textbox(label="Owner name (optional)", show_label=False, placeholder="Owner name (optional)",
+                           scale=3, container=False)
+        go = gr.Button("Protect", variant="primary", scale=1)
+    status = gr.Markdown()
+    go.click(fn, [inp, owner], [out, status])
+    inp.clear(lambda: (None, ""), None, [out, status])
 
 
 def build_ui() -> gr.Blocks:
-    with gr.Blocks(title="Protective perturbation demo") as ui:
-        gr.Markdown("# Compression-surviving protective perturbation\n"
-                    "Protect an image, run real-world attacks on it, and check how much protection survives. "
-                    + PROTECT_NOTE)
-        state = gr.State(None)
-        with gr.Row():
-            inp = gr.Image(type="pil", label="Input image")
-            prot = _img("Protected (8-bit PNG)")
-            delta = _img("Perturbation, stretched from [-eps, eps] to full range")
-        with gr.Row():
-            method = gr.Dropdown(list(PROTECTORS), value=next(iter(PROTECTORS)), label="Protector")
-            eps = gr.Slider(1, 16, value=float(CFG["eps_255"]), step=1, label="eps (L-inf budget, /255)")
-            use_codec = gr.Checkbox(True, label="codec_layer in the loop")
-            use_vae = gr.Checkbox(False, label="Measure SD-VAE latent shift (downloads ~335 MB once)")
-        go = gr.Button("Protect", variant="primary")
-        with gr.Row():
-            table = gr.Dataframe(headers=["metric", "value"], label="Imperceptibility and file size", interactive=False)
-            file = gr.File(label="Download protected PNG")
-        go.click(do_protect, [inp, eps, method, use_codec], [prot, delta, table, file, state])
-
-        with gr.Tab("Attack"):
-            attack = gr.Dropdown(list(ATTACKS), value="jpeg_q75", label="Attack (real codec / resize / purifier)")
-            a_go = gr.Button("Apply attack")
-            with gr.Row():
-                a_orig, a_prot = _img("Attacked original"), _img("Attacked protected")
-            a_table = gr.Dataframe(headers=["metric", "value"], interactive=False)
-            a_go.click(do_attack, [state, attack, use_vae], [a_orig, a_prot, a_table])
-        with gr.Tab("Survival curves"):
-            s_go = gr.Button("Run every attack on this image")
-            plot = gr.Plot()
-            s_go.click(do_survival, [state, use_vae], [plot])
-        with gr.Tab("AI edit test (Stable Diffusion img2img)"):
-            gr.Markdown("Edits the original and the protected image with the same prompt and seed. "
-                        "Downloads Stable Diffusion 1.5 on first use (about 2 GB in fp16).")
-            with gr.Row():
-                e_attack = gr.Dropdown(list(ATTACKS), value="identity", label="Attack before editing")
-                prompt = gr.Textbox(CFG["eval"]["editor_prompt"], label="Prompt")
-            with gr.Row():
-                strength = gr.Slider(0.1, 0.9, value=float(CFG["eval"]["editor_strength"]), step=0.05, label="Strength")
-                steps = gr.Slider(10, 50, value=30, step=1, label="Steps")
-                seed = gr.Number(0, precision=0, label="Seed")
-            e_go = gr.Button("Edit both")
-            with gr.Row():
-                e_orig, e_prot = _img("Edit of original"), _img("Edit of protected")
-            e_table = gr.Dataframe(headers=["metric", "value"], interactive=False)
-            e_go.click(do_edit, [state, e_attack, prompt, strength, steps, seed], [e_orig, e_prot, e_table])
+    """Build the Shield Studio app: Photo, Video, Voice and Verify tabs."""
+    with gr.Blocks(title="Synth-ID Protect") as ui:
+        gr.Markdown("## Synth-ID Protect")
+        with gr.Tabs():
+            with gr.Tab("Photo"):
+                _protect_tab("image", protect_photo)
+            with gr.Tab("Video"):
+                _protect_tab("video", protect_video)
+            with gr.Tab("Voice"):
+                _protect_tab("audio", protect_voice)
+            with gr.Tab("Verify"):
+                with gr.Row():
+                    f = gr.File(label="Photo, video or audio", file_types=["image", "video", "audio"], scale=3)
+                    with gr.Column(scale=1):
+                        go = gr.Button("Check owner", variant="primary")
+                        result = gr.Markdown()
+                go.click(verify, f, result)
+                f.clear(lambda: "", None, result)
     return ui
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> None:
+    """Command-line entry point: parse options and serve the app."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--share", action="store_true", help="create a public gradio.live link")
+    ap.add_argument("--preset", default="fast", help="photo PGD preset: configs/protect/<preset>.json (default: fast)")
     a = ap.parse_args(argv)
-    build_ui().queue().launch(server_name=a.host, server_port=a.port, share=a.share)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    STATE["preset"] = a.preset
+    if a.share or a.host not in ("127.0.0.1", "localhost", "::1"):
+        log.warning("The UI will be reachable from other machines and uses this machine's vault key. "
+                    "Use it for demos only, and stop it when you are done.")
+    build_ui().queue(default_concurrency_limit=1).launch(
+        server_name=a.host, server_port=a.port, share=a.share, show_error=True, max_file_size=MAX_UPLOAD)
 
 
 if __name__ == "__main__":

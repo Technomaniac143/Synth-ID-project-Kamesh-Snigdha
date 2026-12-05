@@ -1,0 +1,90 @@
+[project]
+name = "synth-id"
+version = "0.3.0"
+description = "Proactive deepfake shield: adversarial protection that survives social-media compression, an owner-ID watermark, and a live fake-media detector."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+
+# ---------------------------------------------------------------- lint
+# One command: `ruff check .` (CI runs it; zero findings allowed).
+[tool.ruff]
+line-length = 132
+target-version = "py310"
+extend-exclude = [".venv", "results", "runs", "models", "data"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes: unused imports and names, undefined names
+    "B",        # bugbear: likely bugs
+    "SIM",      # simpler equivalent code
+    "C90",      # cyclomatic complexity (limit below)
+    "S",        # bandit security rules
+    "D100", "D101", "D102", "D103", "D104",  # every public module, class, method and function has a docstring
+    "UP",       # modern syntax for the target Python (PEP 585 / 604 annotations)
+    "I",        # sorted, grouped imports
+    "ANN",      # type annotations on every function (mypy checks them in CI)
+    "BLE",      # no catch-all `except Exception` without a reason
+    "PT",       # pytest style
+    "PLR0912", "PLR0913", "PLR0915",  # branch, argument and statement budgets per function (below)
+    "RUF100",   # no stale `noqa` comments
+]
+ignore = [
+    "E741",   # `l` and `I` are standard names in the codec maths (luma, identity)
+    "S101",   # assert is how pytest tests, and guards internal invariants
+    "S311",   # `random` drives augmentation, never secrets (those use `secrets`)
+    "S603",   # subprocess with a fixed argv list and no shell (ffmpeg); see SECURITY.md
+    "SIM108", # a ternary is not always clearer than if/else
+    "B905",   # zip() over arrays built to the same length
+    "B028",   # warnings are user-facing notes; the caller frame adds nothing
+    "SIM105", # try/except/pass reads clearer than contextlib.suppress for chmod
+    "ANN401", # `Any` is the honest type for Gradio payloads and parsed JSON
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 8
+max-branches = 12
+max-statements = 50
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "S", "B018", "E402", "ANN", "PLR"]
+"scripts/**" = ["D103", "E402"]  # E402: sys.path bootstrap before project imports
+"demo/**" = ["E402"]
+"conftest.py" = ["D", "ANN"]
+
+# ---------------------------------------------------------------- tests
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]
+
+[tool.coverage.run]
+source = ["protect", "eval", "synthid", "detect"]
+omit = ["*/__main__.py"]
+
+[tool.coverage.report]
+skip_empty = true
+fail_under = 88   # measured 91% on CPU without model downloads; CI fails if coverage drops below
+show_missing = false
+
+# ---------------------------------------------------------------- security
+[tool.bandit]
+exclude_dirs = ["tests", ".venv"]
+skips = ["B101", "B311", "B404", "B603"]
+
+# ---------------------------------------------------------------- types
+[tool.mypy]
+python_version = "3.12"
+files = ["protect", "eval", "synthid", "detect"]
+ignore_missing_imports = true   # torch extras, diffusers, cv2, lpips ship partial or no stubs
+check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = false
+no_implicit_optional = true

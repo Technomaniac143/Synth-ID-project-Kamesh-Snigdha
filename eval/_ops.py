@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Optional
 
 import torch
 
@@ -28,7 +27,7 @@ def quantize_8bit(x: torch.Tensor) -> torch.Tensor:
     return round_ste(clamp_ste(x, 0.0, 1.0) * 255.0) / 255.0
 
 
-def no_autocast(device_type: str):
+def no_autocast(device_type: str) -> contextlib.AbstractContextManager:
     """Disable autocast so DCT/quantisation run in fp32 even inside an fp16 autocast region."""
     try:
         return torch.autocast(device_type=device_type, enabled=False)
@@ -36,21 +35,21 @@ def no_autocast(device_type: str):
         return contextlib.nullcontext()
 
 
-def _rng_device(generator: Optional[torch.Generator]):
+def _rng_device(generator: torch.Generator | None) -> torch.device:
     return generator.device if generator is not None else torch.device("cpu")
 
 
-def rand_uniform(lo: float, hi: float, generator: Optional[torch.Generator] = None) -> float:
+def rand_uniform(lo: float, hi: float, generator: torch.Generator | None = None) -> float:
     u = float(torch.rand((), generator=generator, device=_rng_device(generator)))
     return lo + (hi - lo) * u
 
 
-def rand_int(lo: int, hi: int, generator: Optional[torch.Generator] = None) -> int:
+def rand_int(lo: int, hi: int, generator: torch.Generator | None = None) -> int:
     """Uniform integer in [lo, hi] (both inclusive)."""
     return int(torch.randint(lo, hi + 1, (1,), generator=generator, device=_rng_device(generator)))
 
 
-def coin(p: float, generator: Optional[torch.Generator] = None) -> bool:
+def coin(p: float, generator: torch.Generator | None = None) -> bool:
     if p <= 0:
         return False
     if p >= 1:

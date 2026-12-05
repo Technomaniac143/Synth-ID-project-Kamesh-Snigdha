@@ -1,4 +1,4 @@
-"""Person B module: differentiable compression layer, evaluation harness, survival plots.
+"""Evaluation module: differentiable compression layer, evaluation harness, survival plots.
 
     from eval import codec_layer, evaluate, bind_protect
 

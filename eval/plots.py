@@ -5,7 +5,7 @@ so every plot compares methods on the same axes. Uses matplotlib's object API (n
 """
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from matplotlib.figure import Figure
 
@@ -14,16 +14,16 @@ XLABELS = {"jpeg": "JPEG quality", "webp": "WebP quality", "rescale": "downscale
 LOWER_IS_STRONGER = ("_cos",)  # for cosine similarity, lower means more disruption
 
 
-def curve_families(result: Mapping) -> List[str]:
+def curve_families(result: Mapping) -> list[str]:
     """Families with at least two numeric points, in suite order."""
-    counts: Dict[str, int] = {}
+    counts: dict[str, int] = {}
     for v in result["survival"].values():
         if v["param"] is not None and v["family"] != "identity":
             counts[v["family"]] = counts.get(v["family"], 0) + 1
     return [f for f, c in counts.items() if c >= 2]
 
 
-def _series(result: Mapping, family: str, metric: str):
+def _series(result: Mapping, family: str, metric: str) -> tuple[list[float], list[float], list[float]]:
     pts = sorted((v["param"], v["metrics"][metric]) for v in result["survival"].values()
                  if v["family"] == family and v["param"] is not None and metric in v["metrics"])
     return [p for p, _ in pts], [s["mean"] for _, s in pts], [s["std"] for _, s in pts]
@@ -34,8 +34,9 @@ def _ylabel(metric: str) -> str:
     return metric + hint
 
 
-def plot_survival(results: Mapping[str, Mapping], metric: str, families: Optional[Sequence[str]] = None,
-                  title: Optional[str] = None) -> Figure:
+def plot_survival(results: Mapping[str, Mapping], metric: str, families: Sequence[str] | None = None,
+                  title: str | None = None) -> Figure:
+    """Plot one survival metric against attack strength, one line per protector."""
     first = next(iter(results.values()))
     fams = list(families) if families is not None else curve_families(first)
     fig = Figure(figsize=(4.0 * max(1, len(fams)), 3.4), layout="constrained")
@@ -86,8 +87,9 @@ def plot_attacks(results: Mapping[str, Mapping], metric: str,
     return fig
 
 
-def available_metrics(result: Mapping) -> List[str]:
-    keys: List[str] = []
+def available_metrics(result: Mapping) -> list[str]:
+    """List the survival metrics present in a result, in first-seen order."""
+    keys: list[str] = []
     for v in result["survival"].values():
         keys += [k for k in v["metrics"] if k not in keys]
     return keys

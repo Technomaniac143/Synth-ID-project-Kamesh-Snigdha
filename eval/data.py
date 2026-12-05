@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -29,7 +28,7 @@ def resize_center_crop(img: Image.Image, size: int) -> Image.Image:
 class ImageFolder(Dataset):
     """All images under ``root`` (recursive, sorted by path). ``size=None`` keeps native size."""
 
-    def __init__(self, root, size: Optional[int] = 512, max_images: Optional[int] = None):
+    def __init__(self, root: str | Path, size: int | None = 512, max_images: int | None = None) -> None:
         self.root = Path(root)
         if not self.root.is_dir():
             raise FileNotFoundError(f"image folder not found: {self.root}")
@@ -43,8 +42,8 @@ class ImageFolder(Dataset):
         return len(self.paths)
 
     def __getitem__(self, i: int) -> torch.Tensor:
-        with Image.open(self.paths[i]) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
+        with Image.open(self.paths[i]) as f:
+            img = ImageOps.exif_transpose(f).convert("RGB")
         if self.size:
             img = resize_center_crop(img, self.size)
         return pil_to_tensor(img)
@@ -54,7 +53,7 @@ class SyntheticImages(Dataset):
     """Deterministic, download-free test images (smooth colour fields, stripes, edges, grain).
     For smoke tests only; real conclusions need real photos in ``data/images``."""
 
-    def __init__(self, n: int = 4, size: int = 256, seed: int = 0):
+    def __init__(self, n: int = 4, size: int = 256, seed: int = 0) -> None:
         self.n, self.size, self.seed = n, size, seed
 
     def __len__(self) -> int:

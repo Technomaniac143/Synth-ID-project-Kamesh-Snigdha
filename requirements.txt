@@ -1,13 +1,29 @@
 # Install torch first for your GPU, e.g. (RTX 50xx needs CUDA 12.8+ builds):
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-numpy
-pillow
-matplotlib
-pyyaml
-pytest
-lpips
-gradio
-diffusers
-transformers
-accelerate
-safetensors
+# System: ffmpeg + ffprobe on PATH (video / audio).
+# Lower bounds are the versions the test suite runs on; Hugging Face weights are pinned in protect/hub.py.
+
+# core
+numpy>=1.26
+pillow>=10.3
+scipy>=1.11
+pyyaml>=6.0.1
+cryptography>=42.0
+
+# models and metrics
+diffusers>=0.30
+transformers>=4.44
+accelerate>=0.33
+safetensors>=0.4.3
+lpips>=0.1.4
+matplotlib>=3.8
+
+# apps
+gradio>=5.0
+fastapi>=0.115
+uvicorn>=0.30
+opencv-python-headless>=4.9,<5   # 5.x drops the Haar face cascade the live detector uses
+onnxruntime>=1.18
+websockets>=12.0
+
+# optional voice disruption: pip install speechbrain

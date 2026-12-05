@@ -1,1 +1,1 @@
-# Repo-root conftest: makes `eval`, `demo` and (later) `protect` importable in tests.
+# Repo-root conftest: makes `eval`, `demo`, `protect` and `synthid` importable in tests.

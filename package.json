@@ -1,0 +1,19 @@
+{
+  "name": "synth-id-web",
+  "private": true,
+  "description": "Lint and tests for the browser extension (extension/) and the offline page (web/protect.html).",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "test": "node --test \"tests/js/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "jsdom": "31.0.1"
+  }
+}
