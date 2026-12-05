@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -217,7 +218,7 @@ PIPE_BYTES = 16 << 20   # raw-frame pipe buffer. subprocess's default Windows pi
 
 def _pipe(size: int = PIPE_BYTES) -> tuple[int, int]:
     """(read_fd, write_fd) of an OS pipe with a large buffer on Windows; plain os.pipe elsewhere."""
-    if os.name == "nt":
+    if sys.platform == "win32":   # sys.platform, not os.name, so mypy skips this branch elsewhere
         import _winapi
         import msvcrt
         r, w = _winapi.CreatePipe(None, size)
